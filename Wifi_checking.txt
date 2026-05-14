@@ -1,0 +1,3 @@
+netstat -ano | findstr :9999
+tasklist /fi "PID eq 1234"
+taskkill /PID 1234 /F

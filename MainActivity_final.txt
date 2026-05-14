@@ -1,0 +1,677 @@
+package com.example.harsensor.accelerometer;
+
+import android.Manifest;
+import android.annotation.SuppressLint;
+import android.content.ContentResolver;
+import android.content.ContentValues;
+import android.content.Context;
+import android.content.Intent;
+import android.content.pm.PackageManager;
+import android.hardware.Sensor;
+import android.hardware.SensorEvent;
+import android.hardware.SensorEventListener;
+import android.hardware.SensorManager;
+import android.net.Uri;
+import android.os.Build;
+import android.os.Bundle;
+import android.os.Environment;
+import android.provider.MediaStore;
+import android.util.Log;
+import android.view.View;
+import android.widget.Button;
+import android.widget.EditText;
+import android.widget.SeekBar;
+import android.widget.TextView;
+import android.widget.Toast;
+
+import androidx.appcompat.app.AppCompatActivity;
+import androidx.core.app.ActivityCompat;
+import androidx.core.content.ContextCompat;
+import androidx.core.content.FileProvider;
+
+import org.json.JSONObject;
+
+import java.io.File;
+import java.io.FileOutputStream;
+import java.io.OutputStream;
+import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
+import java.util.Date;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.atomic.AtomicLong;
+import java.net.DatagramPacket;
+import java.net.DatagramSocket;
+import java.net.InetAddress;
+
+/**
+ * MainActivity with UDP transmit + ACK mechanism.
+ *
+ * - Each outgoing packet includes "seq": a sequence number.
+ * - An internal receiver thread listens for ACK JSON: {"ack": <seq>}
+ * - Each packet will be retried up to MAX_RETRIES until an ACK is received.
+ *
+ * IMPORTANT: update SERVER_IP to your PC address.
+ */
+public class MainActivity extends AppCompatActivity implements SensorEventListener {
+    private static final String TAG = "MainActivity";
+
+    // UDP target (set your PC IP)
+    private static final String SERVER_IP = "192.168.0.226"; // <-- set to your PC IPv4
+    private static final int SERVER_PORT = 9999;
+
+    // retry config
+    private static final int MAX_RETRIES = 3;
+    private static final long RETRY_WAIT_MS = 200L; // wait between retries for ACK
+
+    // UI & sensors
+    private SensorManager sensorManager;
+    private Sensor accelerometer, gyroscope;
+    private TextView xValue, yValue, zValue, xGyroValue, yGyroValue, zGyroValue;
+    private Button btnStartStop, btnShare;
+    private SeekBar seekSamplingSmall;
+    private EditText etSamplingSmall;
+
+    // state
+    private boolean isRecording = false;
+    private String accFilename = "";
+    private String gyrFilename = "";
+    private int samplingHz = 50;
+
+    // background executors
+    private final ExecutorService fileWriterExecutor = Executors.newSingleThreadExecutor();
+    private final ExecutorService netExecutor = Executors.newSingleThreadExecutor();
+
+    // UDP socket + networking
+    private DatagramSocket udpSocket = null;
+    private InetAddress serverAddress = null;
+
+    // ACK tracking
+    private final AtomicLong seqCounter = new AtomicLong(0);
+    // stores acked seq => true
+    private final ConcurrentHashMap<Long, Boolean> acks = new ConcurrentHashMap<>();
+    private volatile boolean recvRunning = false;
+    private Thread recvThread = null;
+
+    // FileProvider authority (must match manifest)
+    private static final String FILEPROVIDER_AUTHORITY = "com.example.harsensor.accelerometer.fileprovider";
+
+    // Visible file URIs (MediaStore) or legacy file URIs
+    private Uri accFileUri = null;
+    private Uri gyrFileUri = null;
+
+    // PERMISSION constants
+    private static final int REQ_WRITE_EXTERNAL = 1001;
+
+    @SuppressLint("MissingInflatedId")
+    @Override
+    protected void onCreate(Bundle savedInstanceState) {
+        super.onCreate(savedInstanceState);
+        setContentView(R.layout.activity_main); // ensure this layout exists
+
+        // bind views
+        xValue = findViewById(R.id.xValue);
+        yValue = findViewById(R.id.yValue);
+        zValue = findViewById(R.id.zValue);
+        xGyroValue = findViewById(R.id.xGyroValue);
+        yGyroValue = findViewById(R.id.yGyroValue);
+        zGyroValue = findViewById(R.id.zGyroValue);
+
+        btnStartStop = findViewById(R.id.btnStartStop);
+        btnShare = findViewById(R.id.btnShare);
+        seekSamplingSmall = findViewById(R.id.seekSamplingSmall);
+        etSamplingSmall = findViewById(R.id.etSamplingSmall);
+
+        // sampling UI defaults
+        samplingHz = 50;
+        seekSamplingSmall.setMax(199);
+        seekSamplingSmall.setProgress(samplingHz - 1);
+        etSamplingSmall.setText(String.valueOf(samplingHz));
+
+        seekSamplingSmall.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
+            @Override public void onProgressChanged(SeekBar seekBar, int progress, boolean fromUser) {
+                int hz = progress + 1;
+                samplingHz = hz;
+                etSamplingSmall.setText(String.valueOf(hz));
+                if (isRecording) updateSensorRate();
+            }
+            @Override public void onStartTrackingTouch(SeekBar seekBar) { }
+            @Override public void onStopTrackingTouch(SeekBar seekBar) { }
+        });
+
+        etSamplingSmall.setOnFocusChangeListener((v, hasFocus) -> {
+            if (!hasFocus) {
+                String txt = etSamplingSmall.getText().toString();
+                try {
+                    int val = Integer.parseInt(txt);
+                    if (val < 1 || val > 200) {
+                        etSamplingSmall.setText(String.valueOf(samplingHz));
+                        Toast.makeText(MainActivity.this, "Enter 1–200", Toast.LENGTH_SHORT).show();
+                        return;
+                    }
+                    samplingHz = val;
+                    seekSamplingSmall.setProgress(samplingHz - 1);
+                    if (isRecording) updateSensorRate();
+                } catch (NumberFormatException e) {
+                    etSamplingSmall.setText(String.valueOf(samplingHz));
+                    Toast.makeText(MainActivity.this, "Enter a number", Toast.LENGTH_SHORT).show();
+                }
+            }
+        });
+
+        // sensors
+        sensorManager = (SensorManager) getSystemService(Context.SENSOR_SERVICE);
+        accelerometer = sensorManager != null ? sensorManager.getDefaultSensor(Sensor.TYPE_ACCELEROMETER) : null;
+        gyroscope = sensorManager != null ? sensorManager.getDefaultSensor(Sensor.TYPE_GYROSCOPE) : null;
+
+        if (accelerometer == null) {
+            xValue.setText("Accelerometer not supported");
+            yValue.setText("Accelerometer not supported");
+            zValue.setText("Accelerometer not supported");
+        }
+        if (gyroscope == null) {
+            xGyroValue.setText("Gyro not supported");
+            yGyroValue.setText("Gyro not supported");
+            zGyroValue.setText("Gyro not supported");
+        }
+
+        btnStartStop.setOnClickListener(v -> {
+            isRecording = !isRecording;
+            if (isRecording) startRecording();
+            else stopRecording();
+        });
+
+        btnShare.setOnClickListener(v -> shareBothCsvs());
+    }
+
+    // ---------------- UDP + ACK helpers ----------------
+
+    private void initUdpAndReceiver() {
+        try {
+            serverAddress = InetAddress.getByName(SERVER_IP);
+            udpSocket = new DatagramSocket(); // ephemeral local port
+            udpSocket.setSoTimeout(0); // blocking receive allowed on recv thread
+            Log.d(TAG, "UDP socket prepared to send to " + SERVER_IP + ":" + SERVER_PORT);
+
+            // start receiver thread to listen for ACKs
+            recvRunning = true;
+            recvThread = new Thread(this::recvLoop, "udp-recv-thread");
+            recvThread.start();
+        } catch (Exception e) {
+            Log.e(TAG, "UDP init failed: " + e.getMessage(), e);
+            udpSocket = null;
+            serverAddress = null;
+        }
+    }
+
+    private void recvLoop() {
+        byte[] buf = new byte[2048];
+        while (recvRunning && udpSocket != null && !udpSocket.isClosed()) {
+            try {
+                DatagramPacket p = new DatagramPacket(buf, buf.length);
+                udpSocket.receive(p); // blocking
+                String s = new String(p.getData(), p.getOffset(), p.getLength(), StandardCharsets.UTF_8).trim();
+                Log.d(TAG, "UDP RX from " + p.getAddress() + ":" + p.getPort() + " -> " + s);
+                try {
+                    JSONObject j = new JSONObject(s);
+                    if (j.has("ack")) {
+                        long ackSeq = j.getLong("ack");
+                        acks.put(ackSeq, true);
+                        Log.d(TAG, "Received ACK for seq=" + ackSeq);
+                    } else if (j.has("status") && j.has("seq")) {
+                        long ackSeq = j.getLong("seq");
+                        acks.put(ackSeq, true);
+                        Log.d(TAG, "Received status ack seq=" + ackSeq + " (" + j.optString("status") + ")");
+                    }
+                } catch (Exception je) {
+                    Log.w(TAG, "Ignored non-json ack packet: " + je.getMessage());
+                }
+            } catch (Exception e) {
+                if (recvRunning) {
+                    Log.w(TAG, "recvLoop exception: " + e.getMessage());
+                } else {
+                    // recv stopped intentionally
+                    Log.d(TAG, "recvLoop stopping");
+                }
+                // loop continues until recvRunning = false or socket closed
+            }
+        }
+    }
+
+    /**
+     * Send JSON packet with a "seq" field and retry until ack or attempts exhausted.
+     * Runs in netExecutor thread (non-blocking to UI/sensor).
+     */
+    private void sendUdpJsonWithAck(String sensorType, long timestampMs, float v1, float v2, float v3) {
+        if (udpSocket == null || serverAddress == null) return;
+
+        final long seq = seqCounter.incrementAndGet();
+        try {
+            JSONObject json = new JSONObject();
+            json.put("sensor", sensorType);
+            json.put("ts", timestampMs);
+            json.put("x", v1);
+            json.put("y", v2);
+            json.put("z", v3);
+            json.put("samplingHz", samplingHz);
+            json.put("seq", seq);
+
+            final byte[] payload = json.toString().getBytes(StandardCharsets.UTF_8);
+
+            // network retry task
+            netExecutor.execute(() -> {
+                int attempt = 0;
+                boolean gotAck = false;
+                while (attempt < MAX_RETRIES && !gotAck) {
+                    attempt++;
+                    try {
+                        DatagramPacket packet = new DatagramPacket(payload, payload.length, serverAddress, SERVER_PORT);
+                        udpSocket.send(packet);
+                        Log.d(TAG, "Sent seq=" + seq + " attempt=" + attempt);
+                    } catch (Exception e) {
+                        Log.e(TAG, "UDP send error seq=" + seq + " attempt=" + attempt + " : " + e.getMessage(), e);
+                    }
+
+                    // wait for ACK presence in 'acks' with small polling window
+                    long waited = 0;
+                    while (waited < RETRY_WAIT_MS) {
+                        if (acks.containsKey(seq)) {
+                            gotAck = true;
+                            break;
+                        }
+                        try { Thread.sleep(50); } catch (InterruptedException ignored) {}
+                        waited += 50;
+                    }
+                }
+
+                if (gotAck) {
+                    Log.d(TAG, "Packet seq=" + seq + " acknowledged.");
+                } else {
+                    Log.w(TAG, "Packet seq=" + seq + " NOT acknowledged after " + MAX_RETRIES + " attempts.");
+                }
+
+                // Optionally clear old acks to keep map small
+                acks.remove(seq); // keep memory bounded
+            });
+
+        } catch (Exception e) {
+            Log.e(TAG, "Failed build JSON seq=" + seq + " : " + e.getMessage(), e);
+        }
+    }
+
+    private void closeUdpAndReceiver() {
+        recvRunning = false;
+        if (udpSocket != null) {
+            try { udpSocket.close(); } catch (Exception ignored) {}
+            udpSocket = null;
+        }
+        // interrupt receiver thread
+        if (recvThread != null) {
+            try { recvThread.interrupt(); } catch (Exception ignored) {}
+            recvThread = null;
+        }
+        acks.clear();
+    }
+
+    // ---------------- end UDP + ACK helpers ----------------
+
+    private void startRecording() {
+        // if on older Android we need write permission to create public files
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) {
+            if (!hasWriteExternalPermission()) {
+                requestWriteExternalPermission();
+                // user will need to press Start again after granting permission
+                Toast.makeText(this, "Please grant storage permission and press Start again", Toast.LENGTH_LONG).show();
+                isRecording = false;
+                return;
+            }
+        }
+
+        long ts = new Date().getTime();
+        accFilename = "acc_" + ts + ".csv";
+        gyrFilename = "gyr_" + ts + ".csv";
+
+        // create internal/external header + visible files
+        ensureCsvHeader(accFilename);
+        ensureCsvHeader(gyrFilename);
+
+        // create visible files and store URIs (makes them appear in Documents/Sensor_Data/<date>/)
+        accFileUri = createVisibleFile(accFilename);
+        gyrFileUri = createVisibleFile(gyrFilename);
+
+        // init UDP & start receiver
+        initUdpAndReceiver();
+
+        int periodUs = hzToPeriodUs(samplingHz);
+        if (accelerometer != null) sensorManager.registerListener(this, accelerometer, periodUs);
+        if (gyroscope != null) sensorManager.registerListener(this, gyroscope, periodUs);
+
+        btnStartStop.setText("Stop");
+        Log.d(TAG, "Recording started (visible files: " + accFileUri + " , " + gyrFileUri + ")");
+        Toast.makeText(this, "Recording started", Toast.LENGTH_SHORT).show();
+    }
+
+    private void stopRecording() {
+        if (sensorManager != null) sensorManager.unregisterListener(this);
+
+        closeUdpAndReceiver();
+
+        btnStartStop.setText("Start");
+        Log.d(TAG, "Recording stopped");
+        Toast.makeText(this, "Recording stopped", Toast.LENGTH_SHORT).show();
+    }
+
+    private int hzToPeriodUs(int hz) {
+        if (hz <= 0) return SensorManager.SENSOR_DELAY_NORMAL;
+        int us = 1000000 / hz;
+        if (us < 1000) us = 1000;
+        if (us > 1000000) us = 1000000;
+        return us;
+    }
+
+    private void updateSensorRate() {
+        if (sensorManager == null) return;
+        sensorManager.unregisterListener(this);
+        int periodUs = hzToPeriodUs(samplingHz);
+        if (accelerometer != null) sensorManager.registerListener(this, accelerometer, periodUs);
+        if (gyroscope != null) sensorManager.registerListener(this, gyroscope, periodUs);
+        Log.d(TAG, "Sensor rate updated to " + samplingHz + " Hz");
+    }
+
+    @Override
+    public void onSensorChanged(SensorEvent event) {
+        if (!isRecording) return;
+        long timestamp = System.currentTimeMillis();
+
+        if (event.sensor.getType() == Sensor.TYPE_ACCELEROMETER) {
+            final float ax = event.values[0];
+            final float ay = event.values[1];
+            final float az = event.values[2];
+
+            runOnUiThread(() -> {
+                xValue.setText(String.format("X: %.3f", ax));
+                yValue.setText(String.format("Y: %.3f", ay));
+                zValue.setText(String.format("Z: %.3f", az));
+            });
+
+            final String line = String.format("%d,ACC,%.6f,%.6f,%.6f\n", timestamp, ax, ay, az);
+            appendLineToCsvAsync(accFilename, line);
+
+            // send over UDP with ACK/retry
+            sendUdpJsonWithAck("ACC", timestamp, ax, ay, az);
+
+        } else if (event.sensor.getType() == Sensor.TYPE_GYROSCOPE) {
+            final float gx = event.values[0];
+            final float gy = event.values[1];
+            final float gz = event.values[2];
+
+            runOnUiThread(() -> {
+                xGyroValue.setText(String.format("X: %.3f", gx));
+                yGyroValue.setText(String.format("Y: %.3f", gy));
+                zGyroValue.setText(String.format("Z: %.3f", gz));
+            });
+
+            final String line = String.format("%d,GYR,%.6f,%.6f,%.6f\n", timestamp, gx, gy, gz);
+            appendLineToCsvAsync(gyrFilename, line);
+
+            // send over UDP with ACK/retry
+            sendUdpJsonWithAck("GYR", timestamp, gx, gy, gz);
+        }
+    }
+
+    // Writes both to internal files directory and visible Documents via MediaStore (or legacy)
+    private void appendLineToCsvAsync(final String filename, final String line) {
+        if (filename == null || filename.isEmpty()) {
+            Log.w(TAG, "No filename, skipping write");
+            return;
+        }
+        fileWriterExecutor.execute(() -> appendLineToCsv(filename, line));
+    }
+
+    private void appendLineToCsv(String filename, String data) {
+        // internal file (app-private)
+        try {
+            File internal = new File(getFilesDir(), filename);
+            try (FileOutputStream fos = openFileOutput(filename, Context.MODE_APPEND)) {
+                fos.write(data.getBytes(StandardCharsets.UTF_8));
+                fos.flush();
+            }
+            Log.d(TAG, "Wrote internal CSV: " + internal.getAbsolutePath() + " -> " + data.trim());
+        } catch (Exception e) {
+            Log.e(TAG, "Internal CSV write failed: " + e.getMessage(), e);
+        }
+
+        // external app-specific (visible via Files app but under Android/data which can be hidden over MTP)
+        try {
+            File extDir = getExternalFilesDir("SensorLogs");
+            if (extDir != null) {
+                if (!extDir.exists()) extDir.mkdirs();
+                File out = new File(extDir, filename);
+                try (FileOutputStream fos2 = new FileOutputStream(out, true)) {
+                    fos2.write(data.getBytes(StandardCharsets.UTF_8));
+                    fos2.flush();
+                }
+                Log.d(TAG, "Wrote external app-specific CSV: " + out.getAbsolutePath() + " -> " + data.trim());
+            } else {
+                Log.w(TAG, "External storage not available (getExternalFilesDir returned null)");
+            }
+        } catch (Exception e) {
+            Log.e(TAG, "External CSV write failed: " + e.getMessage(), e);
+        }
+
+        // Also append to the MediaStore-visible file (if created) or legacy visible file
+        try {
+            byte[] bytes = data.getBytes(StandardCharsets.UTF_8);
+            if (filename.startsWith("acc_") && accFileUri != null) {
+                appendToVisibleFile(accFileUri, bytes);
+            } else if (filename.startsWith("gyr_") && gyrFileUri != null) {
+                appendToVisibleFile(gyrFileUri, bytes);
+            }
+        } catch (Exception e) {
+            Log.e(TAG, "appendToVisibleFile failed: " + e.getMessage(), e);
+        }
+    }
+
+    private void ensureCsvHeader(final String filename) {
+        if (filename == null || filename.isEmpty()) return;
+        fileWriterExecutor.execute(() -> {
+            // internal
+            try {
+                File f = new File(getFilesDir(), filename);
+                if (!f.exists()) {
+                    try (FileOutputStream fos = openFileOutput(filename, Context.MODE_PRIVATE)) {
+                        String header = "timestamp_ms,sensor_type,x,y,z\n";
+                        fos.write(header.getBytes(StandardCharsets.UTF_8));
+                        fos.flush();
+                    }
+                    Log.d(TAG, "Created internal header: " + f.getAbsolutePath());
+                }
+            } catch (Exception e) {
+                Log.e(TAG, "Create internal header failed: " + e.getMessage(), e);
+            }
+
+            // external app-specific
+            try {
+                File extDir = getExternalFilesDir("SensorLogs");
+                if (extDir != null) {
+                    if (!extDir.exists()) extDir.mkdirs();
+                    File out = new File(extDir, filename);
+                    if (!out.exists()) {
+                        try (FileOutputStream fos2 = new FileOutputStream(out, true)) {
+                            String header = "timestamp_ms,sensor_type,x,y,z\n";
+                            fos2.write(header.getBytes(StandardCharsets.UTF_8));
+                            fos2.flush();
+                        }
+                        Log.d(TAG, "Created external app-specific header: " + out.getAbsolutePath());
+                    }
+                }
+            } catch (Exception e) {
+                Log.e(TAG, "Create external header failed: " + e.getMessage(), e);
+            }
+
+            // If visible file URI already created, write header there as well.
+            try {
+                if (filename.startsWith("acc_") && accFileUri != null) {
+                    appendToVisibleFile(accFileUri, "timestamp_ms,sensor_type,x,y,z\n".getBytes(StandardCharsets.UTF_8));
+                } else if (filename.startsWith("gyr_") && gyrFileUri != null) {
+                    appendToVisibleFile(gyrFileUri, "timestamp_ms,sensor_type,x,y,z\n".getBytes(StandardCharsets.UTF_8));
+                }
+            } catch (Exception e) {
+                Log.w(TAG, "Failed to write header to visible file: " + e.getMessage());
+            }
+        });
+    }
+
+    /**
+     * Create a visible file under Documents/Sensor_Data/<YYYY-MM-DD>/filename
+     * - On Android Q+ uses MediaStore (no WRITE_EXTERNAL_STORAGE required)
+     * - On older Android writes to Environment.getExternalStoragePublicDirectory (needs WRITE_EXTERNAL_STORAGE)
+     */
+    private Uri createVisibleFile(String filename) {
+        try {
+            String dateStr = new java.text.SimpleDateFormat("yyyy-MM-dd").format(new Date());
+            String relativePath = Environment.DIRECTORY_DOCUMENTS + "/Sensor_Data/" + dateStr + "/";
+
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                ContentValues values = new ContentValues();
+                values.put(MediaStore.MediaColumns.DISPLAY_NAME, filename);
+                values.put(MediaStore.MediaColumns.MIME_TYPE, "text/csv");
+                values.put(MediaStore.MediaColumns.RELATIVE_PATH, relativePath);
+
+                ContentResolver resolver = getContentResolver();
+                Uri uri = resolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values);
+                if (uri != null) {
+                    Log.d(TAG, "Created visible file (MediaStore): " + filename + " -> " + uri);
+                    // write header immediately (append mode)
+                    appendToVisibleFile(uri, "timestamp_ms,sensor_type,x,y,z\n".getBytes(StandardCharsets.UTF_8));
+                    return uri;
+                } else {
+                    Log.w(TAG, "MediaStore insert returned null for " + filename);
+                }
+            } else {
+                // legacy external documents (API < 29)
+                File docs = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOCUMENTS);
+                File sensorFolder = new File(docs, "Sensor_Data" + File.separator + dateStr);
+                if (!sensorFolder.exists()) sensorFolder.mkdirs();
+                File out = new File(sensorFolder, filename);
+                if (!out.exists()) {
+                    try (FileOutputStream fos = new FileOutputStream(out, true)) {
+                        String header = "timestamp_ms,sensor_type,x,y,z\n";
+                        fos.write(header.getBytes(StandardCharsets.UTF_8));
+                        fos.flush();
+                    }
+                }
+                Uri uri = Uri.fromFile(out);
+                Log.d(TAG, "Created visible file (legacy): " + out.getAbsolutePath());
+                return uri;
+            }
+        } catch (Exception e) {
+            Log.e(TAG, "createVisibleFile failed: " + e.getMessage(), e);
+        }
+        return null;
+    }
+
+    private void appendToVisibleFile(Uri uri, byte[] bytes) {
+        if (uri == null) return;
+        try {
+            OutputStream os = null;
+            try {
+                // try append mode first ("wa")
+                os = getContentResolver().openOutputStream(uri, "wa");
+            } catch (Exception ignored) {
+                // fallback to default open (some implementations may not support "wa")
+                try {
+                    os = getContentResolver().openOutputStream(uri);
+                } catch (Exception e) {
+                    os = null;
+                }
+            }
+            if (os != null) {
+                os.write(bytes);
+                os.flush();
+                os.close();
+            } else {
+                Log.w(TAG, "Could not open output stream for URI: " + uri);
+            }
+        } catch (Exception e) {
+            Log.e(TAG, "appendToVisibleFile error: " + e.getMessage(), e);
+        }
+    }
+
+    // Shares internal files via FileProvider. You already have provider set up in manifest & files_paths.xml.
+    private void shareBothCsvs() {
+        ArrayList<Uri> uris = new ArrayList<>();
+        if (accFilename != null && !accFilename.isEmpty()) {
+            File accFile = new File(getFilesDir(), accFilename);
+            if (accFile.exists()) {
+                Uri u = FileProvider.getUriForFile(this, FILEPROVIDER_AUTHORITY, accFile);
+                uris.add(u);
+            } else {
+                Log.w(TAG, "ACC internal file not found: " + accFile.getAbsolutePath());
+            }
+        }
+        if (gyrFilename != null && !gyrFilename.isEmpty()) {
+            File gyrFile = new File(getFilesDir(), gyrFilename);
+            if (gyrFile.exists()) {
+                Uri u = FileProvider.getUriForFile(this, FILEPROVIDER_AUTHORITY, gyrFile);
+                uris.add(u);
+            } else {
+                Log.w(TAG, "GYR internal file not found: " + gyrFile.getAbsolutePath());
+            }
+        }
+
+        if (uris.isEmpty()) {
+            Toast.makeText(this, "No CSV files to share — record first", Toast.LENGTH_SHORT).show();
+            return;
+        }
+
+        Intent shareIntent = new Intent(Intent.ACTION_SEND_MULTIPLE);
+        shareIntent.setType("text/csv");
+        shareIntent.putParcelableArrayListExtra(Intent.EXTRA_STREAM, uris);
+        shareIntent.putExtra(Intent.EXTRA_SUBJECT, "Sensor CSVs");
+        shareIntent.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
+        startActivity(Intent.createChooser(shareIntent, "Share CSV files"));
+    }
+
+    @Override public void onAccuracyChanged(Sensor sensor, int accuracy) { /* unused */ }
+
+    // ---------- Permission helpers for API < 29 ----------
+    private boolean hasWriteExternalPermission() {
+        return ContextCompat.checkSelfPermission(this, Manifest.permission.WRITE_EXTERNAL_STORAGE) == PackageManager.PERMISSION_GRANTED;
+    }
+
+    private void requestWriteExternalPermission() {
+        ActivityCompat.requestPermissions(this, new String[]{Manifest.permission.WRITE_EXTERNAL_STORAGE}, REQ_WRITE_EXTERNAL);
+    }
+
+    @Override
+    public void onRequestPermissionsResult(int requestCode, String[] permissions, int[] grantResults) {
+        if (requestCode == REQ_WRITE_EXTERNAL) {
+            if (grantResults.length > 0 && grantResults[0] == PackageManager.PERMISSION_GRANTED) {
+                Toast.makeText(this, "Storage permission granted — press Start again", Toast.LENGTH_SHORT).show();
+            } else {
+                Toast.makeText(this, "Storage permission denied — cannot create public files", Toast.LENGTH_LONG).show();
+            }
+        } else {
+            super.onRequestPermissionsResult(requestCode, permissions, grantResults);
+        }
+    }
+
+    @Override
+    protected void onPause() {
+        super.onPause();
+        if (isRecording) {
+            stopRecording();
+            isRecording = false;
+        }
+    }
+
+    @Override
+    protected void onDestroy() {
+        super.onDestroy();
+        fileWriterExecutor.shutdownNow();
+        netExecutor.shutdownNow();
+        closeUdpAndReceiver();
+    }
+}

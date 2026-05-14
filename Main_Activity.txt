@@ -1,0 +1,379 @@
+package com.example.harsensor.accelerometer;
+
+import android.annotation.SuppressLint;
+import android.content.Context;
+import android.content.Intent;
+import android.hardware.Sensor;
+import android.hardware.SensorEvent;
+import android.hardware.SensorEventListener;
+import android.hardware.SensorManager;
+import android.net.Uri;
+import android.os.Bundle;
+import android.util.Log;
+import android.view.View;
+import android.widget.Button;
+import android.widget.TextView;
+import android.widget.SeekBar;
+import android.widget.EditText;
+import android.widget.Toast;
+
+
+
+import androidx.appcompat.app.AppCompatActivity;
+import androidx.core.content.FileProvider;
+
+import java.io.File;
+import java.io.FileOutputStream;
+import java.io.IOException;
+import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
+import java.util.Date;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+
+public class MainActivity extends AppCompatActivity implements SensorEventListener {
+
+    private static final String TAG = "MainActivity";
+
+    private SensorManager sensorManager;
+    private Sensor accelerometer, mGyroscope;
+    
+    private TextView xValue, yValue, zValue, xGyroValue, yGyroValue, zGyroValue;
+    private Button btnStartStop, btnShare;
+
+    private boolean IsDataRequested = false;
+    private String accFilename = "";
+    private String gyrFilename = "";
+    // sampling controls
+    private SeekBar seekSamplingSmall;
+    private EditText etSamplingSmall;
+    private int samplingHz = 50;
+
+    // executor for file writes
+    private final ExecutorService fileWriterExecutor = Executors.newSingleThreadExecutor();
+
+    // FileProvider authority (must match manifest)
+    private static final String FILEPROVIDER_AUTHORITY = "com.example.harsensor.accelerometer.fileprovider";
+
+    @SuppressLint("MissingInflatedId")
+    @Override
+    protected void onCreate(Bundle savedInstanceState) {
+        super.onCreate(savedInstanceState);
+        setContentView(R.layout.activity_main);
+
+        // views
+        xValue = findViewById(R.id.xValue);
+        yValue = findViewById(R.id.yValue);
+        zValue = findViewById(R.id.zValue);
+
+        xGyroValue = findViewById(R.id.xGyroValue);
+        yGyroValue = findViewById(R.id.yGyroValue);
+        zGyroValue = findViewById(R.id.zGyroValue);
+
+        btnStartStop = findViewById(R.id.btnStartStop);
+        btnShare = findViewById(R.id.btnShare);
+        // --- sampling controls wiring ---
+        seekSamplingSmall = findViewById(R.id.seekSamplingSmall);
+        etSamplingSmall = findViewById(R.id.etSamplingSmall);
+
+// default
+        samplingHz = 50;
+        seekSamplingSmall.setMax(199); // maps to 1..200
+        seekSamplingSmall.setProgress(samplingHz - 1);
+        etSamplingSmall.setText(String.valueOf(samplingHz));
+
+// SeekBar listener: update EditText & samplingHz
+        seekSamplingSmall.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
+            @Override
+            public void onProgressChanged(SeekBar seekBar, int progress, boolean fromUser) {
+                int hz = progress + 1;
+                samplingHz = hz;
+                etSamplingSmall.setText(String.valueOf(hz));
+                if (IsDataRequested) { // if currently recording, apply immediately
+                    updateSensorRate();
+                }
+            }
+
+            @Override
+            public void onStartTrackingTouch(SeekBar seekBar) { }
+
+            @Override
+            public void onStopTrackingTouch(SeekBar seekBar) { }
+        });
+
+// EditText focus change: validate & update SeekBar
+        etSamplingSmall.setOnFocusChangeListener(new View.OnFocusChangeListener() {
+            @Override
+            public void onFocusChange(View v, boolean hasFocus) {
+                if (!hasFocus) {
+                    String text = etSamplingSmall.getText().toString();
+                    try {
+                        int val = Integer.parseInt(text);
+                        if (val >= 1 && val <= 200) {
+                            samplingHz = val;
+                            seekSamplingSmall.setProgress(samplingHz - 1);
+                            if (IsDataRequested) updateSensorRate();
+                        } else {
+                            etSamplingSmall.setText(String.valueOf(samplingHz));
+                            Toast.makeText(MainActivity.this, "Enter 1–200", Toast.LENGTH_SHORT).show();
+                        }
+                    } catch (NumberFormatException e) {
+                        etSamplingSmall.setText(String.valueOf(samplingHz));
+                        Toast.makeText(MainActivity.this, "Enter a number", Toast.LENGTH_SHORT).show();
+                    }
+                }
+            }
+        });
+
+        Log.d(TAG, "onCreate: Initializing Sensor Services");
+        sensorManager = (SensorManager) getSystemService(Context.SENSOR_SERVICE);
+        accelerometer = sensorManager != null ? sensorManager.getDefaultSensor(Sensor.TYPE_ACCELEROMETER) : null;
+        mGyroscope = sensorManager != null ? sensorManager.getDefaultSensor(Sensor.TYPE_GYROSCOPE) : null;
+
+        if (accelerometer == null) {
+            xValue.setText("Accelerometer not supported");
+            yValue.setText("Accelerometer not supported");
+            zValue.setText("Accelerometer not supported");
+        }
+
+        if (mGyroscope == null) {
+            xGyroValue.setText("Gyro not supported");
+            yGyroValue.setText("Gyro not supported");
+            zGyroValue.setText("Gyro not supported");
+        }
+
+        // Start/Stop toggle
+        btnStartStop.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                IsDataRequested = !IsDataRequested;
+                if (IsDataRequested) {
+                    long ts = new Date().getTime();
+                    accFilename = "acc_" + ts + ".csv";
+                    gyrFilename = "gyr_" + ts + ".csv";
+
+                    ensureCsvHeader(accFilename);
+                    ensureCsvHeader(gyrFilename);
+
+                    startSensors();
+                    btnStartStop.setText("Stop");
+                    Log.d(TAG, "Recording started: " + accFilename + " & " + gyrFilename);
+                } else {
+                    stopSensors();
+                    btnStartStop.setText("Start");
+                    Log.d(TAG, "Recording stopped.");
+                }
+            }
+        });
+
+        // Share both CSVs
+        btnShare.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                shareBothCsvs();
+            }
+        });
+    }
+
+    private void startSensors() {
+        if (sensorManager == null) return;
+
+        int periodUs = hzToPeriodUs(samplingHz);
+
+        if (accelerometer != null) {
+            sensorManager.registerListener(this, accelerometer, periodUs);
+            Log.d(TAG, "Registered accelerometer listener @ " + samplingHz + " Hz (" + periodUs + " us)");
+        }
+        if (mGyroscope != null) {
+            sensorManager.registerListener(this, mGyroscope, periodUs);
+            Log.d(TAG, "Registered gyroscope listener @ " + samplingHz + " Hz (" + periodUs + " us)");
+        }
+    }
+
+    private void stopSensors() {
+        if (sensorManager != null) sensorManager.unregisterListener(this);
+
+        // Optionally clear UI
+        xValue.setText("X: —");
+        yValue.setText("Y: —");
+        zValue.setText("Z: —");
+        xGyroValue.setText("X: —");
+        yGyroValue.setText("Y: —");
+        zGyroValue.setText("Z: —");
+    }
+    private int hzToPeriodUs(int hz) {
+        if (hz <= 0) return SensorManager.SENSOR_DELAY_NORMAL;
+        int us = 1000000 / hz;
+        if (us < 1000) us = 1000;
+        if (us > 1000000) us = 1000000;
+        return us;
+    }
+
+    private void updateSensorRate() {
+        if (sensorManager == null) return;
+        sensorManager.unregisterListener(this);
+        int periodUs = hzToPeriodUs(samplingHz);
+        if (accelerometer != null)
+            sensorManager.registerListener(this, accelerometer, periodUs);
+        if (mGyroscope != null)
+            sensorManager.registerListener(this, mGyroscope, periodUs);
+        Log.d(TAG, "Sensor rates updated to " + samplingHz + " Hz");
+    }
+
+
+
+
+    @Override
+    public void onSensorChanged(final SensorEvent sensorEvent) {
+        if (!IsDataRequested) return;
+
+        Sensor sensor = sensorEvent.sensor;
+        final long timestamp = System.currentTimeMillis();
+
+        if (sensor.getType() == Sensor.TYPE_ACCELEROMETER) {
+            final float ax = sensorEvent.values[0];
+            final float ay = sensorEvent.values[1];
+            final float az = sensorEvent.values[2];
+
+            runOnUiThread(new Runnable() {
+                @Override
+                public void run() {
+                    xValue.setText(String.format("X: %.3f", ax));
+                    yValue.setText(String.format("Y: %.3f", ay));
+                    zValue.setText(String.format("Z: %.3f", az));
+                }
+            });
+
+            final String line = String.format("%d,ACC,%.6f,%.6f,%.6f\n", timestamp, ax, ay, az);
+            appendLineToCsvAsync(accFilename, line);
+
+        } else if (sensor.getType() == Sensor.TYPE_GYROSCOPE) {
+            final float gx = sensorEvent.values[0];
+            final float gy = sensorEvent.values[1];
+            final float gz = sensorEvent.values[2];
+
+            runOnUiThread(new Runnable() {
+                @Override
+                public void run() {
+                    xGyroValue.setText(String.format("X: %.3f", gx));
+                    yGyroValue.setText(String.format("Y: %.3f", gy));
+                    zGyroValue.setText(String.format("Z: %.3f", gz));
+                }
+            });
+
+            final String line = String.format("%d,GYR,%.6f,%.6f,%.6f\n", timestamp, gx, gy, gz);
+            appendLineToCsvAsync(gyrFilename, line);
+        }
+    }
+
+    /**
+     * Create CSV header if file doesn't exist.
+     */
+    private void ensureCsvHeader(final String filename) {
+        if (filename == null || filename.isEmpty()) return;
+
+        fileWriterExecutor.execute(new Runnable() {
+            @Override
+            public void run() {
+                File f = new File(getFilesDir(), filename);
+                if (f.exists()) {
+                    Log.d(TAG, "CSV exists: " + f.getAbsolutePath());
+                    return;
+                }
+                String header = "timestamp_ms,sensor_type,x,y,z\n";
+                try (FileOutputStream fos = openFileOutput(filename, Context.MODE_PRIVATE)) {
+                    fos.write(header.getBytes(StandardCharsets.UTF_8));
+                    Log.d(TAG, "Header created: " + f.getAbsolutePath());
+                } catch (IOException e) {
+                    Log.e(TAG, "Failed to write header: " + e.getMessage(), e);
+                }
+            }
+        });
+    }
+
+    /**
+     * Append a line to CSV asynchronously.
+     */
+    private void appendLineToCsvAsync(final String filename, final String line) {
+        if (filename == null || filename.isEmpty()) {
+            Log.w(TAG, "No filename, skipping write");
+            return;
+        }
+        fileWriterExecutor.execute(new Runnable() {
+            @Override
+            public void run() {
+                appendLineToCsv(filename, line);
+            }
+        });
+    }
+
+    /**
+     * Synchronous append (background thread).
+     */
+    private void appendLineToCsv(String filename, String data) {
+        if (filename == null || filename.isEmpty()) return;
+        try (FileOutputStream fos = openFileOutput(filename, Context.MODE_APPEND)) {
+            fos.write(data.getBytes(StandardCharsets.UTF_8));
+        } catch (IOException e) {
+            Log.e(TAG, "Append failed: " + e.getMessage(), e);
+        }
+    }
+
+    /**
+     * Shares both CSV files (if they exist) using FileProvider and ACTION_SEND_MULTIPLE.
+     */
+    private void shareBothCsvs() {
+        ArrayList<Uri> uris = new ArrayList<>();
+
+        if (accFilename != null && !accFilename.isEmpty()) {
+            File accFile = new File(getFilesDir(), accFilename);
+            if (accFile.exists()) {
+                Uri u = FileProvider.getUriForFile(this, FILEPROVIDER_AUTHORITY, accFile);
+                uris.add(u);
+            } else {
+                Log.w(TAG, "ACC file not found: " + accFile.getAbsolutePath());
+            }
+        }
+
+        if (gyrFilename != null && !gyrFilename.isEmpty()) {
+            File gyrFile = new File(getFilesDir(), gyrFilename);
+            if (gyrFile.exists()) {
+                Uri u = FileProvider.getUriForFile(this, FILEPROVIDER_AUTHORITY, gyrFile);
+                uris.add(u);
+            } else {
+                Log.w(TAG, "GYR file not found: " + gyrFile.getAbsolutePath());
+            }
+        }
+
+        if (uris.isEmpty()) {
+            Log.w(TAG, "No CSVs to share. Record data first.");
+            return;
+        }
+
+        Intent shareIntent = new Intent(Intent.ACTION_SEND_MULTIPLE);
+        shareIntent.setType("*/*"); // allow apps that accept multiple files
+        shareIntent.putParcelableArrayListExtra(Intent.EXTRA_STREAM, uris);
+        shareIntent.putExtra(Intent.EXTRA_SUBJECT, "Sensor CSVs");
+        shareIntent.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
+
+        startActivity(Intent.createChooser(shareIntent, "Share CSV files"));
+    }
+
+    @Override
+    public void onAccuracyChanged(Sensor sensor, int accuracy) {
+        // not used
+    }
+
+    @Override
+    protected void onPause() {
+        super.onPause();
+        if (sensorManager != null) sensorManager.unregisterListener(this);
+    }
+
+    @Override
+    protected void onDestroy() {
+        super.onDestroy();
+        fileWriterExecutor.shutdownNow();
+    }
+
+}
